@@ -1,0 +1,94 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MQuickJS 文件管理</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:1rem;background:#111;color:#eee}
+h2{margin:.2rem 0}a{color:#6cf}
+table{width:100%;border-collapse:collapse;margin:.6rem 0}
+td,th{border-bottom:1px solid #333;padding:.4rem .5rem;text-align:left;font-size:.9rem}
+th{color:#9ab}
+button{padding:.4rem .8rem;margin:.2rem;cursor:pointer;background:#234;color:#eee;border:1px solid #456;border-radius:4px}
+button:hover{background:#345}
+.path{color:#8f8;font-family:monospace;margin:.4rem 0}
+.sz{color:#9ab;text-align:right}.act{text-align:right;white-space:nowrap}
+#msg{color:#fc6;white-space:pre-wrap;margin:.4rem 0}
+</style></head>
+<body>
+<h2>MQuickJS 文件管理 <small style="color:#9ab">littlefs /data</small></h2>
+<div><a href="/editor">main.js 编辑器</a> · <button id="reboot">重启</button></div>
+<div class="path" id="path">/data</div>
+<div>
+<button id="up">上级</button>
+<button data-go="/data/std/native">native 模块</button>
+<button data-go="/data/std/js">JS 模块</button>
+<button id="mkdir">新建目录</button>
+</div>
+<div><input type="file" id="f"> <button id="upload">上传到当前目录</button></div>
+<div id="msg"></div>
+<table><thead><tr><th>名称</th><th class="sz">大小</th><th class="act">操作</th></tr></thead>
+<tbody id="rows"></tbody></table>
+<script>
+let cur = '/data';
+const $ = id => document.getElementById(id);
+const msg = t => { $('msg').textContent = t; };
+const esc = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
+
+async function load() {
+  $('path').textContent = cur;
+  const r = await fetch('/api/list?path=' + encodeURIComponent(cur));
+  if (!r.ok) { msg('列目录失败: ' + r.status); return; }
+  const a = await r.json();
+  a.sort((x,y) => (y.dir - x.dir) || x.name.localeCompare(y.name));
+  let h = '';
+  for (const e of a) {
+    const p = cur + '/' + e.name;
+    const nm = e.dir ? '📁 ' + esc(e.name) : esc(e.name);
+    const open = e.dir
+      ? '<button data-go="' + esc(p) + '">打开</button>'
+      : '<a href="/api/file?path=' + encodeURIComponent(p) + '"><button>下载</button></a>';
+    h += '<tr><td>' + nm + '</td><td class="sz">' + (e.dir ? '-' : e.size) +
+         '</td><td class="act">' + open + ' <button data-del="' + esc(p) + '">删除</button></td></tr>';
+  }
+  $('rows').innerHTML = h || '<tr><td colspan="3">空目录</td></tr>';
+  msg('');
+}
+function go(p) { cur = p; load(); }
+function up() { if (cur === '/data') return; cur = cur.substring(0, cur.lastIndexOf('/')) || '/data'; load(); }
+async function del(p) {
+  if (!confirm('删除 ' + p + ' ?')) return;
+  const r = await fetch('/api/delete?path=' + encodeURIComponent(p), {method:'POST'});
+  msg('删除: ' + await r.text()); load();
+}
+async function upload() {
+  const f = $('f').files[0];
+  if (!f) { msg('先选择文件'); return; }
+  const p = cur + '/' + f.name;
+  const b = await f.arrayBuffer();
+  msg('上传 ' + p + ' ...');
+  const r = await fetch('/api/upload?path=' + encodeURIComponent(p), {method:'POST', body:b});
+  msg('上传 ' + p + ': ' + await r.text());
+  $('f').value = ''; load();
+}
+async function mkdir() {
+  const n = prompt('新目录名'); if (!n) return;
+  const p = cur + '/' + n;
+  const r = await fetch('/api/mkdir?path=' + encodeURIComponent(p), {method:'POST'});
+  msg('建目录: ' + await r.text()); load();
+}
+async function reboot() {
+  if (!confirm('重启设备?')) return;
+  await fetch('/api/reboot', {method:'POST'}); msg('重启中...');
+}
+document.addEventListener('click', e => {
+  const t = e.target;
+  if (t.dataset && t.dataset.go) go(t.dataset.go);
+  if (t.dataset && t.dataset.del) del(t.dataset.del);
+});
+$('up').onclick = up;
+$('mkdir').onclick = mkdir;
+$('upload').onclick = upload;
+$('reboot').onclick = reboot;
+load();
+</script>
+</body></html>

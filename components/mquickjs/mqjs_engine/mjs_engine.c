@@ -22,7 +22,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
-#include "esp_spiffs.h"
+#include "esp_littlefs.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -136,6 +136,11 @@ static int eval_interrupt(JSContext *ctx, void *opaque)
 static void eval_begin(void)
 {
     s_deadline_us = esp_timer_get_time() + (int64_t)MJS_EVAL_TIMEOUT_MS * 1000;
+}
+
+void mjs_eval_begin(void)
+{
+    eval_begin();
 }
 
 void mjs_dump_exception(JSContext *ctx)
@@ -619,15 +624,14 @@ esp_err_t mjs_engine_init(size_t heap_size)
     if (s_ctx)
         return ESP_OK;
 
-    esp_vfs_spiffs_conf_t conf = {
-        .base_path = "/spiffs",
+    esp_vfs_littlefs_conf_t conf = {
+        .base_path = "/data",
         .partition_label = "storage",
-        .max_files = 8,
         .format_if_mount_failed = true,
     };
-    esp_err_t err = esp_vfs_spiffs_register(&conf);
+    esp_err_t err = esp_vfs_littlefs_register(&conf);
     if (err != ESP_OK)
-        mjs_log("SPIFFS mount failed: %s", esp_err_to_name(err));
+        mjs_log("littlefs mount failed: %s", esp_err_to_name(err));
 
     s_event_q = xQueueCreate(MJS_EVENT_QUEUE_LEN, sizeof(event_t));
     if (!s_event_q)
@@ -691,83 +695,79 @@ static char *build_bootstrap(void)
     return s;
 }
 
-static bool s_user_script_enabled = true;
+static bool s_data_script_enabled = true;
 
-void mjs_engine_set_user_script_enabled(bool enabled)
+void mjs_engine_set_data_script_enabled(bool enabled)
 {
-    s_user_script_enabled = enabled;
+    s_data_script_enabled = enabled;
+}
+
+/* Run the embedded script straight from the firmware image: BOOT recovery,
+ * or /data/main.js missing/empty/failed.  Does not touch the data partition. */
+static void run_embedded(void)
+{
+    if (!s_embedded || !s_embedded_len) {
+        mjs_log("no embedded script");
+        return;
+    }
+    mjs_log("running embedded main.js (%u bytes)", (unsigned)s_embedded_len);
+    eval_begin();
+    JSValue ret = JS_Eval(s_ctx, (const char *)s_embedded, s_embedded_len,
+                          "<embedded main.js>", 0);
+    if (JS_IsException(ret))
+        mjs_dump_exception(s_ctx);
+    else
+        mjs_log("embedded main.js finished");
 }
 
 static void run_script(void)
 {
-    uint8_t *buf = NULL;
-    size_t len = 0;
-    const char *filename = "/spiffs/main.js";
-    bool from_embedded = false;
+    const char *filename = "/data/main.js";
 
-    /* A user script can be uploaded from the web UI.  It takes priority over
-     * the firmware image; a syntax/runtime error falls back to main.js so the
-     * upload page remains reachable. */
-    if (s_user_script_enabled)
-        buf = mjs_read_file("/spiffs/user.js", &len);
-    if (buf && len) {
-        mjs_log("running /spiffs/user.js (%u bytes)", (unsigned)len);
-        eval_begin();
-        JSValue ret = JS_Eval(s_ctx, (const char *)buf, len, "/spiffs/user.js", 0);
-        free(buf);
-        if (!JS_IsException(ret)) {
-            mjs_log("user.js finished");
-            return;
-        }
-        mjs_dump_exception(s_ctx);
-        mjs_log("user.js failed; falling back to main.js");
-        buf = NULL;
-        len = 0;
-    } else if (buf) {
-        free(buf);
-        buf = NULL;
-        len = 0;
-    }
-
-    buf = mjs_read_file(filename, &len);
-    if (s_embedded && s_embedded_len &&
-        (!buf || len != s_embedded_len ||
-         memcmp(buf, s_embedded, s_embedded_len) != 0)) {
-        /* The firmware owns main.js; refresh it when the embedded copy changed. */
-        mjs_log("installing embedded main.js (%u bytes)", (unsigned)s_embedded_len);
-        if (mjs_write_file(filename, s_embedded, s_embedded_len)) {
-            free(buf);
-            buf = malloc(s_embedded_len + 1);
-            if (buf) {
-                memcpy(buf, s_embedded, s_embedded_len);
-                buf[s_embedded_len] = 0;
-                len = s_embedded_len;
-                from_embedded = true;
-            }
-        } else if (!buf) {
-            buf = malloc(s_embedded_len + 1);
-            if (buf) {
-                memcpy(buf, s_embedded, s_embedded_len);
-                buf[s_embedded_len] = 0;
-                len = s_embedded_len;
-                from_embedded = true;
-            }
-        }
-    }
-    if (!buf) {
-        mjs_log("no /spiffs/main.js and no embedded script");
+    /* BOOT held: skip the data partition entirely. */
+    if (!s_data_script_enabled) {
+        run_embedded();
         return;
     }
-    mjs_log("running %s (%u bytes%s)", filename, (unsigned)len,
-            from_embedded ? ", embedded fallback" : "");
 
+    size_t len = 0;
+    uint8_t *buf = mjs_read_file(filename, &len);
+    if (buf && len == 0) {
+        free(buf);
+        buf = NULL;
+    }
+    if (!buf) {
+        /* First boot (or main.js deleted): install the embedded copy once.
+         * Afterwards /data/main.js belongs to the user; firmware updates do
+         * not overwrite it. */
+        if (s_embedded && s_embedded_len &&
+            mjs_write_file(filename, s_embedded, s_embedded_len)) {
+            mjs_log("installed embedded main.js to %s (%u bytes)",
+                    filename, (unsigned)s_embedded_len);
+            buf = malloc(s_embedded_len + 1);
+            if (buf) {
+                memcpy(buf, s_embedded, s_embedded_len);
+                buf[s_embedded_len] = 0;
+                len = s_embedded_len;
+            }
+        }
+        if (!buf) {
+            run_embedded();
+            return;
+        }
+    }
+
+    mjs_log("running %s (%u bytes)", filename, (unsigned)len);
     eval_begin();
     JSValue ret = JS_Eval(s_ctx, (const char *)buf, len, filename, 0);
     free(buf);
-    if (JS_IsException(ret))
+    if (JS_IsException(ret)) {
         mjs_dump_exception(s_ctx);
-    else
+        mjs_log("%s failed; running embedded copy", filename);
+        run_embedded();
+    } else {
         mjs_log("main.js finished");
+    }
 }
 
 void mjs_engine_run(void)

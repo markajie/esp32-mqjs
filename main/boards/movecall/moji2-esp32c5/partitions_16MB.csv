@@ -2,4 +2,4 @@
 nvs,      data, nvs,     0x9000,   0x6000,
 phy_init, data, phy,     0xF000,   0x1000,
 factory,  app,  factory, 0x10000,  0x500000,
-storage,  data, spiffs,  0x510000, 0xAE0000,
+storage,  data, littlefs, 0x510000, 0xAE0000,

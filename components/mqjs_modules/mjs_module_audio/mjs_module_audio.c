@@ -29,6 +29,55 @@ static int s_volume = 70;
 
 static const board_codec_t *s_codec;
 
+/* ---- streaming (ping-pong) record ------------------------------------- */
+#define REC_NBUF 4
+static TaskHandle_t s_rec_task;
+static QueueHandle_t s_rec_free;
+static QueueHandle_t s_rec_filled;
+static uint8_t *s_rec_buf[REC_NBUF];
+static size_t s_rec_buf_bytes;
+static volatile bool s_rec_run;
+
+static void rec_task(void *arg)
+{
+    (void)arg;
+    while (s_rec_run) {
+        int idx = 0;
+        if (xQueueReceive(s_rec_free, &idx, pdMS_TO_TICKS(100)) != pdTRUE)
+            continue;
+        size_t got = 0;
+        while (got < s_rec_buf_bytes && s_rec_run) {
+            size_t n = 0;
+            esp_err_t e = i2s_channel_read(s_rx, s_rec_buf[idx] + got,
+                                           s_rec_buf_bytes - got, &n, pdMS_TO_TICKS(200));
+            if (e != ESP_OK || n == 0)
+                break;
+            got += n;
+        }
+        if (got == s_rec_buf_bytes)
+            xQueueSend(s_rec_filled, &idx, portMAX_DELAY);
+        else
+            xQueueSend(s_rec_free, &idx, portMAX_DELAY);
+    }
+    vTaskDelete(NULL);
+}
+
+static void rec_cleanup(void)
+{
+    s_rec_run = false;
+    if (s_rec_task) {
+        /* give the task time to exit its read loop */
+        vTaskDelay(pdMS_TO_TICKS(250));
+        s_rec_task = NULL;
+    }
+    for (int i = 0; i < REC_NBUF; i++) {
+        free(s_rec_buf[i]);
+        s_rec_buf[i] = NULL;
+    }
+    if (s_rec_free) { vQueueDelete(s_rec_free); s_rec_free = NULL; }
+    if (s_rec_filled) { vQueueDelete(s_rec_filled); s_rec_filled = NULL; }
+}
+
 static esp_err_t codec_bus_write(uint8_t address, uint8_t reg, uint8_t value)
 {
     return mjs_i2c_write_reg(address, reg, value);
@@ -440,9 +489,35 @@ static bool arg_bool(JSContext *ctx, int argc, JSValue *argv, int idx, bool def)
 
 /* ---- JS bindings ------------------------------------------------------- */
 
+/* Read an integer pin from a JS config object, keeping the current value when
+ * the key is absent. Lets audio.init({...}) override board-default wiring. */
+static int pin_prop(JSContext *ctx, JSValue obj, const char *key, int def)
+{
+    JSValue v = JS_GetPropertyStr(ctx, obj, key);
+    int val = def;
+    if (!JS_IsUndefined(v) && !JS_IsNull(v) && !JS_IsException(v))
+        JS_ToInt32(ctx, &val, v);
+    return val;
+}
+
 static JSValue js_init(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv, void *opaque)
 {
-    (void)this_val; (void)argc; (void)argv; (void)opaque;
+    (void)this_val; (void)opaque;
+    /* Optional pins object overrides the compiled board defaults, so the same
+     * firmware works on different wiring: audio.init({mclk,ws,bclk,din,dout,pa,
+     * i2c_sda,i2c_scl,codec_addr}). Values come from /data/std/config/pins.js. */
+    if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+        JSValue p = argv[0];
+        s_pins.mclk = pin_prop(ctx, p, "mclk", s_pins.mclk);
+        s_pins.ws = pin_prop(ctx, p, "ws", s_pins.ws);
+        s_pins.bclk = pin_prop(ctx, p, "bclk", s_pins.bclk);
+        s_pins.din = pin_prop(ctx, p, "din", s_pins.din);
+        s_pins.dout = pin_prop(ctx, p, "dout", s_pins.dout);
+        s_pins.pa = pin_prop(ctx, p, "pa", s_pins.pa);
+        s_pins.i2c_sda = pin_prop(ctx, p, "i2c_sda", s_pins.i2c_sda);
+        s_pins.i2c_scl = pin_prop(ctx, p, "i2c_scl", s_pins.i2c_scl);
+        s_pins.codec_addr = pin_prop(ctx, p, "codec_addr", s_pins.codec_addr);
+    }
     esp_err_t err = audio_hw_init();
     if (err != ESP_OK)
         return mjs_throw(ctx, "audio init: %s", esp_err_to_name(err));
@@ -550,6 +625,80 @@ static JSValue js_record(JSContext *ctx, JSValue *this_val, int argc, JSValue *a
     return ret;
 }
 
+/* Start continuous ping-pong capture: a background task fills REC_NBUF buffers
+ * alternately from I2S; recordRead() drains filled chunks while capture continues
+ * uninterrupted. chunk_ms is the per-chunk duration. */
+static JSValue js_record_start(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv, void *opaque)
+{
+    (void)this_val; (void)opaque;
+    int chunk_ms = arg_int(ctx, argc, argv, 0, 100);
+    if (chunk_ms < 20 || chunk_ms > 1000)
+        return JS_ThrowRangeError(ctx, "recordStart(20..1000)");
+    esp_err_t err = audio_hw_init();
+    if (err != ESP_OK || !s_rx)
+        return mjs_throw(ctx, "audio not ready: %s", esp_err_to_name(err));
+    if (s_rec_task)
+        return JS_TRUE;
+    size_t frames = (size_t)SAMPLE_RATE * (size_t)chunk_ms / 1000;
+    s_rec_buf_bytes = frames * 2 * sizeof(int16_t);
+    s_rec_free = xQueueCreate(REC_NBUF, sizeof(int));
+    s_rec_filled = xQueueCreate(REC_NBUF, sizeof(int));
+    if (!s_rec_free || !s_rec_filled) {
+        rec_cleanup();
+        return mjs_throw(ctx, "record queue alloc failed");
+    }
+    for (int i = 0; i < REC_NBUF; i++) {
+        s_rec_buf[i] = malloc(s_rec_buf_bytes);
+        if (!s_rec_buf[i]) {
+            rec_cleanup();
+            return mjs_throw(ctx, "record buffer alloc failed");
+        }
+        xQueueSend(s_rec_free, &i, 0);
+    }
+    s_rec_run = true;
+    if (xTaskCreate(rec_task, "audio_rec", 4096, NULL, 5, &s_rec_task) != pdPASS) {
+        rec_cleanup();
+        return mjs_throw(ctx, "record task create failed");
+    }
+    return JS_TRUE;
+}
+
+/* Drain one filled chunk as a binary string of mono int16-LE samples (averaged
+ * L/R). Returns null if no chunk is ready within timeout_ms. Capture continues
+ * in the background regardless. */
+static JSValue js_record_read(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv, void *opaque)
+{
+    (void)this_val; (void)opaque;
+    if (!s_rec_task)
+        return JS_NULL;
+    int timeout_ms = arg_int(ctx, argc, argv, 0, 500);
+    int idx = 0;
+    if (xQueueReceive(s_rec_filled, &idx, pdMS_TO_TICKS(timeout_ms)) != pdTRUE)
+        return JS_NULL;
+    /* Return a JS array of mono int16 samples (binary-safe; mquickjs strings
+     * are UTF-8 and would corrupt raw PCM bytes > 127). */
+    size_t frames = s_rec_buf_bytes / (2 * sizeof(int16_t));
+    const int16_t *st = (const int16_t *)s_rec_buf[idx];
+    JSGCRef a_ref;
+    JSValue *a = JS_PushGCRef(ctx, &a_ref);
+    *a = JS_NewArray(ctx, (int)frames);
+    for (size_t i = 0; i < frames; i++) {
+        int16_t m = (int16_t)(((int32_t)st[i * 2] + st[i * 2 + 1]) / 2);
+        JS_SetPropertyUint32(ctx, *a, (uint32_t)i, JS_NewInt32(ctx, m));
+    }
+    JSValue ret = *a;
+    JS_PopGCRef(ctx, &a_ref);
+    xQueueSend(s_rec_free, &idx, 0);
+    return ret;
+}
+
+static JSValue js_record_stop(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv, void *opaque)
+{
+    (void)ctx; (void)this_val; (void)argc; (void)argv; (void)opaque;
+    rec_cleanup();
+    return JS_TRUE;
+}
+
 static JSValue js_set_volume(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv, void *opaque)
 {
     (void)this_val; (void)opaque;
@@ -582,6 +731,9 @@ void mjs_module_audio_init(JSContext *ctx, const mjs_audio_pins_t *pins)
     mjs_module_add_fn(ctx, "audio", "playOgg", js_play_ogg, NULL);
     mjs_module_add_fn(ctx, "audio", "tone", js_tone, NULL);
     mjs_module_add_fn(ctx, "audio", "record", js_record, NULL);
+    mjs_module_add_fn(ctx, "audio", "recordStart", js_record_start, NULL);
+    mjs_module_add_fn(ctx, "audio", "recordRead", js_record_read, NULL);
+    mjs_module_add_fn(ctx, "audio", "recordStop", js_record_stop, NULL);
     mjs_module_add_fn(ctx, "audio", "setVolume", js_set_volume, NULL);
     mjs_module_add_fn(ctx, "audio", "mute", js_mute, NULL);
 }

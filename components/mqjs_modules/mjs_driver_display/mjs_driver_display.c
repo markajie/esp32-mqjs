@@ -58,14 +58,48 @@ static bool require_canvas(JSContext *ctx)
     return true;
 }
 
+/* Read an int from a JS config object, keeping the default when absent. */
+static int pin_prop(JSContext *ctx, JSValue obj, const char *key, int def)
+{
+    JSValue v = JS_GetPropertyStr(ctx, obj, key);
+    int val = def;
+    if (!JS_IsUndefined(v) && !JS_IsNull(v) && !JS_IsException(v))
+        JS_ToInt32(ctx, &val, v);
+    return val;
+}
+
 static JSValue js_init(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv, void *opaque)
 {
     (void)this_val;
-    (void)argc;
-    (void)argv;
     (void)opaque;
 
-    esp_err_t err = display_panel_open();
+    esp_err_t err;
+    if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+        /* JS-configurable wiring: display.init({sclk,cs,rst,d0..d3,backlight,
+         * width,height,swap,pclk_hz}) creates the panel directly from these
+         * pins (values from /data/std/config/pins.js), so one firmware fits
+         * different C5 circuits. */
+        JSValue o = argv[0];
+        display_pins_t p = {
+            .sclk = 0, .cs = 3, .rst = 1, .d0 = 9, .d1 = 8, .d2 = 7, .d3 = 6,
+            .backlight = 2, .width = 360, .height = 360, .swap = 1, .pclk_hz = 0,
+        };
+        p.sclk = pin_prop(ctx, o, "sclk", p.sclk);
+        p.cs = pin_prop(ctx, o, "cs", p.cs);
+        p.rst = pin_prop(ctx, o, "rst", p.rst);
+        p.d0 = pin_prop(ctx, o, "d0", p.d0);
+        p.d1 = pin_prop(ctx, o, "d1", p.d1);
+        p.d2 = pin_prop(ctx, o, "d2", p.d2);
+        p.d3 = pin_prop(ctx, o, "d3", p.d3);
+        p.backlight = pin_prop(ctx, o, "backlight", p.backlight);
+        p.width = pin_prop(ctx, o, "width", p.width);
+        p.height = pin_prop(ctx, o, "height", p.height);
+        p.swap = pin_prop(ctx, o, "swap", p.swap);
+        p.pclk_hz = pin_prop(ctx, o, "pclk_hz", p.pclk_hz);
+        err = display_panel_open_pins(&p);
+    } else {
+        err = display_panel_open();
+    }
     if (err != ESP_OK) {
         s_canvas_ready = false;
         return mjs_throw(ctx, "display init: %s", esp_err_to_name(err));

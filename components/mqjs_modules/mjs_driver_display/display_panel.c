@@ -3,6 +3,9 @@
 #include <string.h>
 
 #include "esp_board_manager_includes.h"
+#include "driver/spi_master.h"
+#include "driver/ledc.h"
+#include "display_st77916.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_panel_io.h"
@@ -26,6 +29,10 @@ static bool s_swap_rgb565;
 static SemaphoreHandle_t s_flush_done;
 static periph_ledc_handle_t *s_backlight;
 static uint32_t s_backlight_max_duty;
+/* Direct LEDC backlight for the JS-pin path (no board manager). */
+static bool s_bl_direct;
+static ledc_mode_t s_bl_speed_mode;
+static ledc_channel_t s_bl_channel;
 
 static bool display_panel_color_done(esp_lcd_panel_io_handle_t io,
                                      esp_lcd_panel_io_event_data_t *edata,
@@ -134,6 +141,121 @@ esp_err_t display_panel_open(void)
     return ESP_OK;
 }
 
+esp_err_t display_panel_open_pins(const display_pins_t *p)
+{
+    if (s_panel != NULL) {
+        return ESP_OK;
+    }
+    if (p == NULL || p->width <= 0 || p->height <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* QSPI bus: four data lines + clock, pins from JS config. */
+    spi_bus_config_t bus_cfg = {
+        .data0_io_num = p->d0,
+        .data1_io_num = p->d1,
+        .data2_io_num = p->d2,
+        .data3_io_num = p->d3,
+        .sclk_io_num = p->sclk,
+        .max_transfer_sz = (int)((size_t)p->width * p->height * 2 + 8),
+    };
+    esp_err_t err = spi_bus_initialize(SPI2_HOST, &bus_cfg, SPI_DMA_CH_AUTO);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "spi bus init: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    esp_lcd_panel_io_spi_config_t io_cfg = {
+        .cs_gpio_num = p->cs,
+        .dc_gpio_num = -1,
+        .spi_mode = 0,
+        .pclk_hz = p->pclk_hz > 0 ? p->pclk_hz : 40 * 1000 * 1000,
+        .lcd_cmd_bits = 32,
+        .lcd_param_bits = 8,
+        .trans_queue_depth = 10,
+        .flags = { .quad_mode = true },
+    };
+    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_spi(SPI2_HOST, &io_cfg, &s_io),
+                        TAG, "panel io spi failed");
+
+    esp_lcd_panel_dev_config_t dev_cfg = {
+        .reset_gpio_num = p->rst,
+        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+        .bits_per_pixel = 16,
+        .vendor_config = (void *)display_st77916_vendor_config(),
+    };
+    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_st77916(s_io, &dev_cfg, &s_panel),
+                        TAG, "new st77916 failed");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(s_panel), TAG, "panel reset failed");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_init(s_panel), TAG, "panel init failed");
+    esp_lcd_panel_disp_on_off(s_panel, true);
+
+    s_width = (uint16_t)p->width;
+    s_height = (uint16_t)p->height;
+    s_swap_rgb565 = p->swap != 0;
+
+    size_t framebuffer_bytes = (size_t)s_width * s_height * sizeof(uint16_t);
+    s_framebuffer = heap_caps_malloc(framebuffer_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_framebuffer == NULL) {
+        s_framebuffer = heap_caps_malloc(framebuffer_bytes, MALLOC_CAP_8BIT);
+    }
+    ESP_RETURN_ON_FALSE(s_framebuffer != NULL, ESP_ERR_NO_MEM, TAG, "framebuffer alloc failed");
+    memset(s_framebuffer, 0, framebuffer_bytes);
+
+    size_t row_bytes = (size_t)s_width * sizeof(uint16_t);
+    s_strip_bytes = DISPLAY_STRIP_BYTES;
+    if (s_strip_bytes < row_bytes) {
+        s_strip_bytes = row_bytes;
+    }
+    s_strip = heap_caps_malloc(s_strip_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (s_strip == NULL && s_strip_bytes > row_bytes) {
+        s_strip_bytes = row_bytes;
+        s_strip = heap_caps_malloc(s_strip_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    }
+    ESP_RETURN_ON_FALSE(s_strip != NULL, ESP_ERR_NO_MEM, TAG, "strip alloc failed");
+
+    s_flush_done = xSemaphoreCreateBinary();
+    ESP_RETURN_ON_FALSE(s_flush_done != NULL, ESP_ERR_NO_MEM, TAG, "semaphore failed");
+    esp_lcd_panel_io_callbacks_t callbacks = { .on_color_trans_done = display_panel_color_done };
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_register_event_callbacks(s_io, &callbacks, NULL),
+                        TAG, "io callbacks failed");
+
+    err = display_panel_present();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "initial black frame: %s", esp_err_to_name(err));
+    }
+
+    /* Direct LEDC backlight on the JS-configured pin. */
+    if (p->backlight >= 0) {
+        ledc_timer_config_t timer = {
+            .speed_mode = LEDC_LOW_SPEED_MODE,
+            .duty_resolution = LEDC_TIMER_10_BIT,
+            .timer_num = LEDC_TIMER_0,
+            .freq_hz = 5000,
+            .clk_cfg = LEDC_AUTO_CLK,
+        };
+        ledc_timer_config(&timer);
+        ledc_channel_config_t chan = {
+            .gpio_num = p->backlight,
+            .speed_mode = LEDC_LOW_SPEED_MODE,
+            .channel = LEDC_CHANNEL_0,
+            .timer_sel = LEDC_TIMER_0,
+            .duty = 0,
+            .hpoint = 0,
+        };
+        ledc_channel_config(&chan);
+        s_bl_direct = true;
+        s_bl_speed_mode = LEDC_LOW_SPEED_MODE;
+        s_bl_channel = LEDC_CHANNEL_0;
+        s_backlight_max_duty = (1u << 10) - 1u;
+        display_panel_backlight(100);
+    }
+
+    ESP_LOGI(TAG, "JS-pin esp_lcd ready: %ux%u, strip=%u, swap=%d",
+             s_width, s_height, (unsigned)s_strip_bytes, (int)s_swap_rgb565);
+    return ESP_OK;
+}
+
 bool display_panel_is_open(void)
 {
     return s_panel != NULL;
@@ -199,16 +321,24 @@ esp_err_t display_panel_present(void)
 
 esp_err_t display_panel_backlight(uint8_t percent)
 {
-    if (s_backlight == NULL) {
+    ledc_mode_t mode;
+    ledc_channel_t channel;
+    if (s_bl_direct) {
+        mode = s_bl_speed_mode;
+        channel = s_bl_channel;
+    } else if (s_backlight != NULL) {
+        mode = s_backlight->speed_mode;
+        channel = s_backlight->channel;
+    } else {
         return ESP_ERR_INVALID_STATE;
     }
     if (percent > 100) {
         percent = 100;
     }
     uint32_t duty = (s_backlight_max_duty * (uint32_t)percent) / 100u;
-    ESP_RETURN_ON_ERROR(ledc_set_duty(s_backlight->speed_mode, s_backlight->channel, duty),
+    ESP_RETURN_ON_ERROR(ledc_set_duty(mode, channel, duty),
                         TAG, "set backlight duty failed");
-    ESP_RETURN_ON_ERROR(ledc_update_duty(s_backlight->speed_mode, s_backlight->channel),
+    ESP_RETURN_ON_ERROR(ledc_update_duty(mode, channel),
                         TAG, "update backlight duty failed");
     return ESP_OK;
 }

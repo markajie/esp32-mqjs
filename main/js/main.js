@@ -1,13 +1,14 @@
 /*
- * main/js/main.js - factory recovery script.
+ * main/js/main.js - factory recovery script (embedded in the firmware).
  *
- * The engine runs /spiffs/user.js first.  If that file is missing or throws,
- * it runs this embedded script instead, so this script must not depend on the
- * network, on credentials, or on any state a previous script left behind.
+ * The engine installs this copy to /data/main.js on first boot, and runs the
+ * embedded copy directly when /data/main.js is missing, empty or throws, or
+ * when BOOT is held.  So this script must not depend on the network, on
+ * credentials, or on any state a previous script left behind.
  *
  * It opens a WPA2 access point and the script uploader, then shows both on
  * the panel.  Join the AP from a phone, open the address, and replace the
- * broken /spiffs/user.js.  Connecting to an existing network is a user.js
+ * broken /data/main.js.  Connecting to an existing network is a main.js
  * concern (wifi.connect); recovery always stays AP-only so it works offline.
  * Every hardware call is guarded and a watchdog retries the access point and
  * the web server, so one failed subsystem can never hide the repair page.
@@ -17,6 +18,12 @@ var AP_PASS = "12345678";
 var AP_URL = "http://192.168.4.1";
 var WEB_PORT = 80;
 var RETRY_MS = 5000;
+
+/* Home network: try STA first so the management page is reachable from the
+ * LAN; fall back to the recovery AP when it is unavailable. */
+var WIFI_SSID = "wei-wei-5G";
+var WIFI_PASS = "guanghui456";
+var staOK = false;
 
 /* Timer slots in components/mquickjs/mqjs_engine/mjs_engine.c (MJS_MAX_TIMERS). */
 var TIMER_SLOTS = 32;
@@ -28,9 +35,23 @@ var webOK = false;
 var webFailed = false;
 
 function apText() {
+  if (staOK) return "WiFi 已连接: " + WIFI_SSID;
   if (apOK) return "WiFi 热点: 已开启";
   if (apFailed) return "WiFi 热点: 启动失败";
-  return "WiFi 热点: 启动中";
+  return "WiFi 启动中";
+}
+
+function startNetwork() {
+  try {
+    wifi.connect(WIFI_SSID, WIFI_PASS, 15000);
+    staOK = true;
+    print("sta ip:", wifi.ip());
+    return;
+  } catch (netError) {
+    staOK = false;
+    print("sta failed:", netError);
+  }
+  startAP();
 }
 
 function webText() {
@@ -67,12 +88,12 @@ function draw() {
     display.fillRect(0, 0, w, 46, bar);
     display.fillRect(0, 46, w, 2, dim);
     display.text(12, 8, "MQuickJS 恢复模式", text);
-    display.text(12, 56, apText(), apOK ? ok : (apFailed ? err : wait));
-    display.text(12, 86, "名称: " + AP_SSID, text);
-    display.text(12, 116, "密码: " + AP_PASS, text);
-    display.text(12, 146, AP_URL, text);
+    display.text(12, 56, apText(), (staOK || apOK) ? ok : (apFailed ? err : wait));
+    display.text(12, 86, staOK ? "WiFi: " + WIFI_SSID : "名称: " + AP_SSID, text);
+    display.text(12, 116, staOK ? "已连接家里网络" : "密码: " + AP_PASS, text);
+    display.text(12, 146, staOK ? "http://" + wifi.ip() : AP_URL, text);
     display.text(12, 176, webText(), webOK ? ok : (webFailed ? err : wait));
-    display.text(12, 206, "手机连热点后打开", dim);
+    display.text(12, 206, staOK ? "浏览器打开上面网址" : "手机连热点后打开", dim);
     display.text(12, 236, "网页保存后重启", dim);
     display.text(12, 266, "打不开页面?", wait);
     display.text(12, 296, "按住 BOOT 再复位", dim);
@@ -113,7 +134,16 @@ function boot() {
   /* The panel is initialized first so AP/web progress stays visible even if
    * the radio or the HTTP server refuses to start. */
   try {
-    display.init();
+    /* Init the panel from JS pin config so one firmware fits different C5
+     * circuits; fall back to board defaults if no config is present. */
+    try {
+      var pc = loader.js("/data/std/config/pins.js").display;
+      display.init({ sclk: pc.sclk, cs: pc.cs, rst: pc.rst, d0: pc.d0, d1: pc.d1,
+        d2: pc.d2, d3: pc.d3, backlight: pc.backlight, width: pc.width,
+        height: pc.height, swap: pc.swap, pclk_hz: pc.pclk_hz });
+    } catch (cfgError) {
+      display.init();
+    }
     displayOK = true;
     print("display ready");
   } catch (displayError) {
@@ -122,10 +152,10 @@ function boot() {
   }
   draw();
 
-  startAP();
+  startNetwork();
   draw();
 
-  /* A failed user.js may have left its own server running on another port;
+  /* A failed main.js may have left its own server running on another port;
    * stop it so the recovery page always owns WEB_PORT. */
   try {
     web.stop();
@@ -135,7 +165,7 @@ function boot() {
   startWeb();
   draw();
 
-  if (apOK && webOK) print("recovery ready");
+  if ((staOK || apOK) && webOK) print("recovery ready");
   else print("recovery incomplete; watchdog will retry");
 }
 
@@ -146,7 +176,7 @@ function retryNetwork() {
     var webWas = webOK;
     var webFailWas = webFailed;
 
-    if (!apOK) startAP();
+    if (!staOK && !apOK) startNetwork();
     if (!webOK) {
       startWeb();
     } else {
@@ -170,7 +200,7 @@ function retryNetwork() {
   }
 }
 
-/* A failed user.js may have scheduled timers before it threw.  They would
+/* A failed main.js may have scheduled timers before it threw.  They would
  * keep drawing, reconnecting, or otherwise fighting this recovery script, so
  * clear every timer slot before scheduling the watchdog. */
 try {
@@ -193,4 +223,34 @@ try {
   boot();
 } catch (bootError) {
   print("boot failed:", bootError);
+}
+
+/* On-demand peripheral modules: native hardware drivers are built into the
+ * firmware; JS wrapper modules in /data/std/js/modules/ auto-load at boot.
+ * Upload a wrapper via the web file manager to enable it, delete to disable —
+ * no firmware reflash. Pin wiring lives in /data/std/config/pins.js. */
+try {
+  var mods = fs.list("/data/std/js/modules");
+  for (var mi = 0; mi < mods.length; mi++) {
+    var mn = mods[mi];
+    if (mn.indexOf(".js") < 0) continue;
+    try {
+      loader.js("/data/std/js/modules/" + mn);
+      print("module loaded:", mn);
+    } catch (modError) {
+      print("module failed:", mn, modError);
+    }
+  }
+} catch (modDirError) {
+  /* modules dir absent: nothing to load */
+}
+
+/* User application module. */
+try {
+  if (fs.exists("/data/std/js/app.js")) {
+    loader.js("/data/std/js/app.js");
+    print("app.js loaded");
+  }
+} catch (appError) {
+  print("app.js failed:", appError);
 }

@@ -16,16 +16,16 @@ typedef JSValue (*mjs_native_fn_t)(JSContext *ctx, JSValue *this_val, int argc,
 typedef void (*mjs_event_fn_t)(void *arg);
 
 /* Create the JS context and start the runtime services (timers, event queue,
- * SPIFFS mount).  heap_size is the MQuickJS heap in bytes. */
+ * littlefs /data mount).  heap_size is the MQuickJS heap in bytes. */
 esp_err_t mjs_engine_init(size_t heap_size);
 
 /* The embedded fallback script (usually main/js/main.js). */
 void mjs_engine_set_embedded_script(const uint8_t *data, size_t len);
 
-/* Skip /spiffs/user.js for this boot (BOOT button recovery). */
-void mjs_engine_set_user_script_enabled(bool enabled);
+/* Skip /data/main.js for this boot (BOOT button recovery). */
+void mjs_engine_set_data_script_enabled(bool enabled);
 
-/* Run the bootstrap + /spiffs/main.js and then the event loop forever. */
+/* Run the bootstrap + /data/main.js and then the event loop forever. */
 void mjs_engine_run(void) __attribute__((noreturn));
 
 JSContext *mjs_engine_ctx(void);
@@ -49,6 +49,10 @@ void mjs_module_add_bool(JSContext *ctx, const char *module, const char *name,
                          bool value);
 
 /* ---- helpers shared by modules ---------------------------------------- */
+
+/* Arm the eval watchdog deadline (call before JS_Eval/JS_Run from outside
+ * the engine, e.g. the module loader). */
+void mjs_eval_begin(void);
 
 void mjs_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void mjs_dump_exception(JSContext *ctx);

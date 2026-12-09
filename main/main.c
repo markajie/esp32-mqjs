@@ -7,6 +7,8 @@
 
 #include "board.h"
 #include "mjs_engine.h"
+#include "mjs_module_net.h"
+#include "mjs_loader.h"
 #include "mjs_module_system.h"
 #include "mjs_module_fs.h"
 #include "mjs_driver_gpio.h"
@@ -14,7 +16,6 @@
 #include "mjs_driver_display.h"
 #include "mjs_module_audio.h"
 #include "mjs_module_wifi.h"
-#include "mjs_module_net.h"
 #include "mjs_module_ble.h"
 #include "mjs_module_web.h"
 #include "mjs_module_mqtt.h"
@@ -42,13 +43,13 @@ void app_main(void)
     ESP_ERROR_CHECK(board_init());
     const board_config_t *b = board_get();
 
-    /* Hold BOOT while resetting to bypass user.js and recover via main.js. */
+    /* Hold BOOT while resetting to bypass /data/main.js and run the embedded copy. */
     if (gpio_get_level(b->boot_pin) == 0) {
-        ESP_LOGW(TAG, "BOOT held: skipping /spiffs/user.js");
-        mjs_engine_set_user_script_enabled(false);
+        ESP_LOGW(TAG, "BOOT held: skipping /data/main.js");
+        mjs_engine_set_data_script_enabled(false);
     }
 
-    esp_err_t err = mjs_engine_init(512 * 1024);
+    esp_err_t err = mjs_engine_init(2 * 1024 * 1024);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "JS engine init failed: %s", esp_err_to_name(err));
         return;
@@ -79,6 +80,9 @@ void app_main(void)
     mjs_module_web_init(ctx);
     mjs_module_mqtt_init(ctx);
     mjs_module_ws_init(ctx);
+
+    /* JS module loader ('loader.js'): user/peripheral modules from littlefs. */
+    mjs_loader_init_module(ctx);
 
     mjs_module_begin(ctx, "board");
     mjs_module_add_str(ctx, "board", "name", b->name);

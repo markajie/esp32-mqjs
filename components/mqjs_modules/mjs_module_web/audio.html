@@ -1,0 +1,37 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>音频测试</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:2rem;background:#111;color:#eee;text-align:center}
+button{font-size:1.2rem;padding:1rem 2rem;cursor:pointer;background:#234;color:#eee;border:1px solid #456;border-radius:8px}
+button:disabled{opacity:.5}
+#state{font-size:1.6rem;margin:2rem;color:#8f8;min-height:2rem}
+.hint{color:#9ab;line-height:1.6}
+a{color:#6cf}
+</style></head>
+<body>
+<h2>音频测试</h2>
+<p class="hint">点按钮后，看到「🎤 录音中」就对着板子说话（约 3 秒），<br>随后自动回放，显示「🔊 回放中」直到「✅ 回放结束」。</p>
+<button id="go">录音 3 秒并回放</button>
+<div id="state">空闲</div>
+<p class="hint"><a href="/">← 文件管理</a></p>
+<script>
+const $ = id => document.getElementById(id);
+const labels = { idle:"空闲", recording:"🎤 录音中…请说话", playing:"🔊 回放中…", done:"✅ 回放结束" };
+async function poll() {
+  try {
+    const r = await fetch('/api/file?path=/data/audio_state.txt');
+    const t = (await r.text()).trim();
+    $('state').textContent = labels[t] || t;
+  } catch (e) {}
+}
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  await fetch('/api/upload?path=/data/audio_cmd.txt', {method:'POST', body:'record'});
+  setTimeout(() => { $('go').disabled = false; }, 9000);
+};
+setInterval(poll, 300);
+poll();
+</script>
+</body></html>

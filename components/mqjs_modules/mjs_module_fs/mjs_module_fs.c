@@ -7,7 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "esp_spiffs.h"
+#include "esp_littlefs.h"
 
 static const char *path_arg(JSContext *ctx, JSValue *argv, int argc, JSCStringBuf *buf)
 {
@@ -129,7 +129,7 @@ static JSValue js_list(JSContext *ctx, JSValue *this_val, int argc, JSValue *arg
 {
     (void)this_val; (void)opaque;
     JSCStringBuf buf;
-    const char *path = "/spiffs";
+    const char *path = "/data";
     if (argc >= 1) {
         path = JS_ToCString(ctx, argv[0], &buf);
         if (!path)
@@ -163,7 +163,7 @@ static JSValue js_info(JSContext *ctx, JSValue *this_val, int argc, JSValue *arg
 {
     (void)this_val; (void)argc; (void)argv; (void)opaque;
     size_t total = 0, used = 0;
-    esp_spiffs_info("storage", &total, &used);
+    esp_littlefs_info("storage", &total, &used);
 
     JSGCRef o_ref;
     JSValue *o = JS_PushGCRef(ctx, &o_ref);
